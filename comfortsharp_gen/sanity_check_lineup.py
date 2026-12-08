@@ -43,18 +43,32 @@ def parse_args():
     parser.add_argument("--base_scene", type=str, default=str(DEFAULT_BASE_SCENE))
     parser.add_argument("--out_dir", type=str, required=True)
     parser.add_argument("--device", type=str, default="cuda", choices=["cuda", "cpu"])
-    parser.add_argument("--samples", type=int, default=24)
+    parser.add_argument("--samples", type=int, default=48)
+    parser.add_argument("--denoise", action="store_true", help="Enable CPU OpenImageDenoise (off by default to avoid Kaggle GPU OIDN crash).")
     parser.add_argument("--solo_size", type=int, default=512, help="Resolution for each of the 12 individual renders.")
     parser.add_argument("--skip_2row", action="store_true", help="Skip extra 2-row/topdown renders.")
     return parser.parse_args(argv)
 
 
-def configure_cycles(device: str, samples: int, width: int, height: int):
+def configure_cycles(device: str, samples: int, width: int, height: int, denoise: bool = False):
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
     scene.cycles.samples = samples
-    scene.cycles.use_denoising = True
+    scene.cycles.use_adaptive_sampling = True
+    scene.cycles.adaptive_threshold = 0.02
+    # CRITICAL on Kaggle T4 (sm_75): Blender 4.5 GPU OIDN can spike VRAM/threads and kill the kernel.
+    # Studio scenes are clean at 48 samples without denoising (and 5x faster!); if --denoise is enabled, force CPU OIDN.
+    scene.cycles.use_denoising = bool(denoise)
+    if denoise:
+        if hasattr(scene.cycles, "denoiser"):
+            scene.cycles.denoiser = "OPENIMAGEDENOISE"
+        if hasattr(scene.cycles, "denoising_use_gpu"):
+            scene.cycles.denoising_use_gpu = False
     scene.cycles.max_bounces = 4
+    scene.cycles.diffuse_bounces = 2
+    scene.cycles.glossy_bounces = 2
+    scene.render.threads_mode = "FIXED"
+    scene.render.threads = 4
     scene.render.resolution_x = width
     scene.render.resolution_y = height
     scene.render.resolution_percentage = 100
@@ -67,8 +81,14 @@ def configure_cycles(device: str, samples: int, width: int, height: int):
             prefs.get_devices()
             cuda_devs = [d for d in prefs.devices if d.type == "CUDA"]
             for d in prefs.devices:
-                d.use = d.type == "CUDA"
-            scene.cycles.device = "GPU" if cuda_devs else "CPU"
+                d.use = False
+            if cuda_devs:
+                # Use strictly 1 GPU per Blender process to avoid multi-GPU CUDA conflicts on Kaggle T4 x2
+                cuda_devs[0].use = True
+                scene.cycles.device = "GPU"
+                print(f"[INFO] Cycles CUDA GPU enabled: {cuda_devs[0].name}", flush=True)
+            else:
+                scene.cycles.device = "CPU"
         except Exception:
             scene.cycles.device = "CPU"
     else:
@@ -194,7 +214,7 @@ def main():
     solo_dir.mkdir(parents=True, exist_ok=True)
 
     bpy.ops.wm.open_mainfile(filepath=str(base_scene))
-    configure_cycles(args.device, args.samples, args.solo_size, args.solo_size)
+    configure_cycles(args.device, args.samples, args.solo_size, args.solo_size, denoise=args.denoise)
 
     # Expand studio floor so wide 12-object side-by-side lineup stays fully on gray ground
     for o in bpy.data.objects:

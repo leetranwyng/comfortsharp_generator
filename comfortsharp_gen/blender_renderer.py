@@ -53,7 +53,8 @@ def parse_args():
     parser.add_argument("--base_scene", type=str, required=True, help="Path to base_scene_centered.blend.")
     parser.add_argument("--out_dir", type=str, required=True, help="Output directory for rendered images + meta.")
     parser.add_argument("--device", type=str, default="cuda", choices=["cuda", "cpu"])
-    parser.add_argument("--samples", type=int, default=32, help="Cycles samples per pixel.")
+    parser.add_argument("--samples", type=int, default=48, help="Cycles samples per pixel.")
+    parser.add_argument("--denoise", action="store_true", help="Enable CPU OIDN denoiser (off by default for Kaggle stability & speed).")
     parser.add_argument("--resolution", type=int, default=IM_SIZE)
     parser.add_argument("--jpeg_quality", type=int, default=95)
     parser.add_argument("--render_shadow", action="store_true", default=True)
@@ -61,24 +62,29 @@ def parse_args():
     return parser.parse_args(argv)
 
 
-def setup_render_engine(device: str, samples: int, res: int, jpeg_quality: int):
+def setup_render_engine(device: str, samples: int, res: int, jpeg_quality: int, denoise: bool = False):
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"
     scene.cycles.samples = samples
     scene.cycles.use_adaptive_sampling = True
     scene.cycles.adaptive_threshold = 0.02
-    scene.cycles.use_denoising = True
-    if hasattr(scene.cycles, "denoiser"):
-        try:
-            scene.cycles.denoiser = "OPENIMAGEDENOISE"
-        except Exception:
-            pass
+    scene.cycles.use_denoising = bool(denoise)
+    if denoise:
+        if hasattr(scene.cycles, "denoiser"):
+            try:
+                scene.cycles.denoiser = "OPENIMAGEDENOISE"
+            except Exception:
+                pass
+        if hasattr(scene.cycles, "denoising_use_gpu"):
+            scene.cycles.denoising_use_gpu = False
     scene.cycles.max_bounces = 4
     scene.cycles.diffuse_bounces = 2
     scene.cycles.glossy_bounces = 2
     scene.cycles.transmission_bounces = 2
     scene.cycles.transparent_max_bounces = 4
 
+    scene.render.threads_mode = "FIXED"
+    scene.render.threads = 4
     scene.render.resolution_x = res
     scene.render.resolution_y = res
     scene.render.resolution_percentage = 100
@@ -91,11 +97,12 @@ def setup_render_engine(device: str, samples: int, res: int, jpeg_quality: int):
         prefs.compute_device_type = "CUDA"
         prefs.get_devices()
         cuda_devs = [d for d in prefs.devices if d.type == "CUDA"]
+        for d in prefs.devices:
+            d.use = False
         if cuda_devs:
-            for d in prefs.devices:
-                d.use = d.type == "CUDA"
+            cuda_devs[0].use = True
             scene.cycles.device = "GPU"
-            print(f"[INFO] Cycles CUDA enabled ({len(cuda_devs)} visible CUDA device(s)).", flush=True)
+            print(f"[INFO] Cycles CUDA enabled: {cuda_devs[0].name}", flush=True)
         else:
             scene.cycles.device = "CPU"
             print("[WARN] No CUDA device found; falling back to Cycles CPU.", flush=True)
@@ -443,7 +450,7 @@ def main():
 
     # Open base_scene_centered.blend ONCE per shard
     bpy.ops.wm.open_mainfile(filepath=str(args.base_scene))
-    setup_render_engine(args.device, args.samples, args.resolution, args.jpeg_quality)
+    setup_render_engine(args.device, args.samples, args.resolution, args.jpeg_quality, denoise=args.denoise)
     templates = preload_normalized_assets(Path(args.assets_dir), needed_assets)
 
     cam_obj = bpy.data.objects.get("Camera") or bpy.context.scene.camera

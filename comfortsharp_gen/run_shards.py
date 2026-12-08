@@ -54,7 +54,7 @@ def parse_args():
     )
     parser.add_argument("--shard_size", type=int, default=200, help="Scenes per tar shard.")
     parser.add_argument("--gpus", type=str, default="0", help="Comma-separated GPU IDs (e.g. '0,1' on Kaggle 2x T4) or 'cpu'.")
-    parser.add_argument("--samples", type=int, default=32, help="Cycles samples per pixel.")
+    parser.add_argument("--samples", type=int, default=48, help="Cycles samples per pixel.")
     parser.add_argument("--resolution", type=int, default=IM_SIZE)
     parser.add_argument("--render_sympl_pngs", action="store_true", help="Include SymPL Setting-5 layout PNGs in shards.")
     parser.add_argument("--debug_arrows", action="store_true", help="Render debug viewer-arrow images (pilot check).")
@@ -142,6 +142,7 @@ def run_single_shard(job: Dict) -> Tuple[str, float]:
     cmd = [
         job["blender_bin"],
         "-b",
+        "-t", "4",
         "-P",
         str(REPO_ROOT / "comfortsharp_gen" / "blender_renderer.py"),
         "--",
