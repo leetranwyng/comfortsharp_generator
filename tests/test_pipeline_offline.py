@@ -57,11 +57,28 @@ class TestComfortSharpOffline(unittest.TestCase):
         self.assertEqual([a["asset_id"] for a in reg], ASSET_IDS)
         self.assertEqual(len(reg), 12)
 
-        # Validate Kaggle notebook JSON
-        nb_path = REPO_ROOT / "notebooks" / "kaggle_comfortsharp_generator.ipynb"
-        nb = json.loads(nb_path.read_text(encoding="utf-8"))
-        self.assertIn("cells", nb)
-        self.assertGreaterEqual(len(nb["cells"]), 5)
+        # Validate Kaggle & Colab notebook JSONs
+        for nb_name, min_cells in [
+            ("kaggle_comfortsharp_generator.ipynb", 5),
+            ("kaggle_sanity_check_12_objects.ipynb", 4),
+            ("colab_comfortsharp_generator.ipynb", 6),
+            ("colab_sanity_check_12_objects.ipynb", 4),
+        ]:
+            nb_path = REPO_ROOT / "notebooks" / nb_name
+            nb = json.loads(nb_path.read_text(encoding="utf-8"))
+            self.assertIn("cells", nb)
+            self.assertGreaterEqual(len(nb["cells"]), min_cells)
+
+        # Verify 100-image checkpoint sharding preserves all scenes and respects cap
+        from comfortsharp_gen.run_shards import chunk_scenes_for_shards
+
+        manifests = build_preset_manifests("pilot", seed=2026)
+        train_scenes = manifests["train"]
+        chunks = chunk_scenes_for_shards(train_scenes, max_images_per_shard=100)
+        self.assertEqual(sum(len(c) for c, _ in chunks), len(train_scenes))
+        for chunk, n_imgs in chunks:
+            self.assertGreaterEqual(len(chunk), 1)
+            self.assertLessEqual(n_imgs, 100)
 
         # Validate recovered base scene exists
         self.assertTrue((REPO_ROOT / "assets" / "base_scene_centered.blend").exists())
