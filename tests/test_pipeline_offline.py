@@ -181,6 +181,7 @@ class TestComfortSharpOffline(unittest.TestCase):
                         **spec,
                         "rl_candidates": rl_cands,
                         "renders": {"rgb": rgb_rel},
+                        "tar_shard": f"shards/{split}_shard_000.tar",
                     }
                     all_recs.append(rec)
 
@@ -198,6 +199,18 @@ class TestComfortSharpOffline(unittest.TestCase):
                 encode_tsv_b64=False,
             )
 
+            # Verify sync_annotations_atomic works cleanly from shards metadata
+            from comfortsharp_gen.run_shards import sync_annotations_atomic
+
+            shard_root = root / "drive_out"
+            (shard_root / "metadata").mkdir(parents=True)
+            (shard_root / "metadata" / "train_shard_000.jsonl").write_text(
+                meta_path.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            synced_stats = sync_annotations_atomic(shard_root, root / "tmp_stage", seed=1234)
+            self.assertEqual(synced_stats["sft_design_a_train.jsonl"], 60)
+            self.assertTrue((shard_root / "annotations" / "dataset_build_summary.json").exists())
+
             # Train has 20 scenes -> 60 SFT A, 60 SFT B, 60 RL (20 loc + 20 pose + 20 qa)
             self.assertEqual(stats["sft_design_a_train.jsonl"], 60)
             self.assertEqual(stats["sft_design_b_train.jsonl"], 60)
@@ -206,10 +219,11 @@ class TestComfortSharpOffline(unittest.TestCase):
             self.assertEqual(stats["qa_test_comfort.jsonl"], 64)
             self.assertTrue((out_dir / "comfortsharp_test_comfort.tsv").exists())
 
-            # Spot-check Design A & B output formatting and faithfulness
+            # Spot-check Design A & B output formatting, tar_shard link, and faithfulness
             sft_a_line = json.loads((out_dir / "sft_design_a_train.jsonl").read_text().splitlines()[0])
             self.assertIn("Assume I add a marker '1' at the position", sft_a_line["response"])
             self.assertIn(f"<answer>{sft_a_line['answer_letter']}</answer>", sft_a_line["response"])
+            self.assertEqual(sft_a_line["tar_shard"], "shards/train_shard_000.tar")
 
             sft_b_line = json.loads((out_dir / "sft_design_b_train.jsonl").read_text().splitlines()[0])
             self.assertIn("<layout>", sft_b_line["response"])

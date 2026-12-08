@@ -19,9 +19,12 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from pathlib import Path
 from typing import Dict, List, Tuple
+
+_ANN_SYNC_LOCK = threading.Lock()
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -271,21 +274,58 @@ def run_single_shard(job: Dict) -> Tuple[str, float]:
     done_tmp = done_flag.with_suffix(".done.tmp")
     done_tmp.write_text(f"ok scenes={len(job['scenes'])} imgs={n_imgs}\n", encoding="utf-8")
     os.replace(done_tmp, done_flag)
-    if hasattr(os, "sync"):
-        try:
-            os.sync()
-        except OSError:
-            pass
 
     # Free fast /tmp buffer immediately
     shutil.rmtree(buf_dir, ignore_errors=True)
+
+    # Immediately refresh unified annotations/ on persistent storage (Drive) after every shard checkpoint
+    ann_stats = sync_annotations_atomic(out_dir, tmp_dir, seed=job.get("seed", 2026))
     elapsed = time.time() - t0
     size_mb = shard_tar.stat().st_size / (1024 * 1024) if shard_tar.exists() else 0.0
+    total_ann_rows = sum(ann_stats.values())
     print(
-        f"[SAVED {tag}] {shard_name} (~{n_imgs} imgs, {size_mb:.1f} MB) -> {shard_tar} ({elapsed:.1f}s)",
+        f"[SAVED {tag}] {shard_name} (~{n_imgs} imgs, {size_mb:.1f} MB) + annotations ({total_ann_rows} rows) -> {out_dir} ({elapsed:.1f}s)",
         flush=True,
     )
     return shard_name, elapsed
+
+
+def sync_annotations_atomic(out_dir: Path, tmp_dir: Path, seed: int = 2026) -> Dict[str, int]:
+    """Rebuild unified annotations/ from all completed shard metadata and atomically sync to out_dir (Drive-safe)."""
+    with _ANN_SYNC_LOCK:
+        meta_files = sorted((out_dir / "metadata").glob("*_shard_*.jsonl"))
+        if not meta_files:
+            return {}
+        stage_dir = tmp_dir / "_annotations_stage"
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir)
+        stage_dir.mkdir(parents=True, exist_ok=True)
+
+        stats = build_datasets_from_metadata(
+            metadata_paths=meta_files,
+            data_root=out_dir,
+            out_dir=stage_dir,
+            render_sympl_pngs=False,
+            export_tsv=True,
+            encode_tsv_b64=False,
+            seed=seed,
+        )
+
+        ann_dst = out_dir / "annotations"
+        ann_dst.mkdir(parents=True, exist_ok=True)
+        for p in stage_dir.iterdir():
+            if p.is_file():
+                dst = ann_dst / p.name
+                dst_tmp = ann_dst / f"{p.name}.tmp"
+                shutil.copy2(p, dst_tmp)
+                os.replace(dst_tmp, dst)
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        if hasattr(os, "sync"):
+            try:
+                os.sync()
+            except OSError:
+                pass
+        return stats
 
 
 def main():
@@ -344,6 +384,7 @@ def main():
                     "debug_arrows": args.debug_arrows,
                     "keep_unpacked": args.keep_unpacked,
                     "resume": args.resume,
+                    "seed": args.seed,
                 })
 
         for idx, j in enumerate(jobs, start=1):
@@ -374,19 +415,10 @@ def main():
                 for fut in concurrent.futures.as_completed(futs):
                     fut.result()
 
-    # 4. Build final unified annotations (Design A SFT, Design B SFT, RL GRPO, COMFORT# Eval JSONL + TSV)
+    # 4. Final annotation sync (also handles --annotations_only or runs where all shards were skipped via --resume)
     meta_files = sorted((out_dir / "metadata").glob("*_shard_*.jsonl"))
-    ann_dir = out_dir / "annotations"
-    print(f"[INFO] Building final SpatialASM & COMFORT# annotations from {len(meta_files)} shard(s)...", flush=True)
-    stats = build_datasets_from_metadata(
-        metadata_paths=meta_files,
-        data_root=out_dir,
-        out_dir=ann_dir,
-        render_sympl_pngs=False,  # Already rendered inside each shard tar if requested
-        export_tsv=True,
-        encode_tsv_b64=False,     # Keep TSV lightweight; images live cleanly in shards/*.tar
-        seed=args.seed,
-    )
+    print(f"[INFO] Finalizing unified SpatialASM & COMFORT# annotations from {len(meta_files)} shard(s)...", flush=True)
+    stats = sync_annotations_atomic(out_dir, Path(args.tmp_dir), seed=args.seed)
     print(f"[ALL DONE] Total wall time: {(time.time() - t_all) / 60:.1f} min", flush=True)
     print(json.dumps(stats, indent=2), flush=True)
 
