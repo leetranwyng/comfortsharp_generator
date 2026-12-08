@@ -159,6 +159,8 @@ def preload_normalized_assets(assets_dir: Path, needed_asset_ids: List[str]) -> 
                 f"Normalized asset not found: expected {glb_path} or {blend_path}. Run normalize_assets.py first."
             )
 
+        tmpl.rotation_mode = "XYZ"
+        tmpl.rotation_euler = (0.0, 0.0, 0.0)
         tmpl.name = f"TMPL_{asset_id}"
         templates[asset_id] = tmpl
     print(f"[INFO] Preloaded {len(templates)} normalized assets into memory.", flush=True)
@@ -302,6 +304,8 @@ def render_single_scene(
         tmpl = templates[o_spec["asset_id"]]
         inst = tmpl.copy()
         inst.name = f"INST_{o_spec['role']}_{o_spec['asset_id']}"
+        # CRITICAL: glTF importer defaults objects to 'QUATERNION', which ignores rotation_euler!
+        inst.rotation_mode = "XYZ"
         inst.location = Vector(o_spec["pos"])
         inst.rotation_euler = (0.0, 0.0, math.radians(o_spec["yaw_deg"]))
         bpy.context.collection.objects.link(inst)
@@ -314,6 +318,17 @@ def render_single_scene(
     actual_ref_pos = tuple(float(v) for v in viewer_obj.matrix_world.translation)
     actual_ref_fwd = viewer_obj.matrix_world.to_quaternion() @ Vector((1.0, 0.0, 0.0))
     actual_ref_yaw = wrap_deg(math.degrees(math.atan2(actual_ref_fwd.y, actual_ref_fwd.x)))
+
+    # Strict yaw check on EVERY placed object (catches any rotation_mode or transform bug immediately!)
+    for o_spec, o_obj in placed_objs:
+        o_fwd = o_obj.matrix_world.to_quaternion() @ Vector((1.0, 0.0, 0.0))
+        o_yaw = wrap_deg(math.degrees(math.atan2(o_fwd.y, o_fwd.x)))
+        yaw_err = abs(wrap_deg(o_yaw - o_spec["yaw_deg"]))
+        if yaw_err > 0.2:
+            raise AssertionError(
+                f"[FATAL] Placement yaw mismatch on {scene_id} ({o_spec['role']} {o_spec['asset_id']}): "
+                f"expected={o_spec['yaw_deg']:.2f} deg vs blender={o_yaw:.2f} deg (rotation_mode={o_obj.rotation_mode})"
+            )
 
     actual_targets = []
     for t_spec, t_obj in placed_objs[1:]:
@@ -436,10 +451,13 @@ def render_single_scene(
 
 def main():
     args = parse_args()
-    out_dir = Path(args.out_dir)
+    manifest_path = Path(args.manifest).resolve()
+    assets_dir = Path(args.assets_dir).resolve()
+    base_scene_path = Path(args.base_scene).resolve()
+    out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    with open(args.manifest, "r", encoding="utf-8") as f:
+    with open(manifest_path, "r", encoding="utf-8") as f:
         specs = [json.loads(line) for line in f if line.strip()]
 
     if not specs:
@@ -449,9 +467,9 @@ def main():
     needed_assets = [o["asset_id"] for s in specs for o in s["objects"]]
 
     # Open base_scene_centered.blend ONCE per shard
-    bpy.ops.wm.open_mainfile(filepath=str(args.base_scene))
+    bpy.ops.wm.open_mainfile(filepath=str(base_scene_path))
     setup_render_engine(args.device, args.samples, args.resolution, args.jpeg_quality, denoise=args.denoise)
-    templates = preload_normalized_assets(Path(args.assets_dir), needed_assets)
+    templates = preload_normalized_assets(assets_dir, needed_assets)
 
     cam_obj = bpy.data.objects.get("Camera") or bpy.context.scene.camera
     if cam_obj is None:
@@ -461,6 +479,7 @@ def main():
     # CRITICAL: base_scene_centered.blend has a 'Track To' constraint targeting Empty at (0,0,0),
     # which would otherwise silently override allo_view, bev_view, and rl_view camera rotations!
     cam_obj.constraints.clear()
+    cam_obj.rotation_mode = "XYZ"
 
     meta_path = out_dir / "metadata.jsonl"
     t0 = time.time()

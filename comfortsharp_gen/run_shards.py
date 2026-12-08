@@ -187,6 +187,17 @@ def _postprocess_shard_images(meta_path: Path, shard_buf_dir: Path, split: str, 
     return meta_path
 
 
+def _read_metadata_scene_ids(meta_path: Path) -> List[str]:
+    ids: List[str] = []
+    if not meta_path.exists():
+        return ids
+    with open(meta_path, "r", encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                ids.append(json.loads(line)["scene_id"])
+    return ids
+
+
 def run_single_shard(job: Dict) -> Tuple[str, float]:
     shard_name = job["shard_name"]
     split = job["split"]
@@ -197,10 +208,18 @@ def run_single_shard(job: Dict) -> Tuple[str, float]:
     done_flag = out_dir / "metadata" / f"{shard_name}.done"
     tag = f"{job.get('job_idx', 1)}/{job.get('total_jobs', 1)}"
     n_imgs = job.get("n_images", len(job["scenes"]))
+    expected_ids = [s["scene_id"] for s in job["scenes"]]
 
     if job["resume"] and done_flag.exists() and shard_tar.exists() and shard_meta_dst.exists():
-        print(f"[SKIP {tag}] {shard_name} (~{n_imgs} imgs) already saved on persistent storage.", flush=True)
-        return shard_name, 0.0
+        existing_ids = _read_metadata_scene_ids(shard_meta_dst)
+        if existing_ids == expected_ids:
+            print(f"[SKIP {tag}] {shard_name} ({len(expected_ids)} scenes, ~{n_imgs} imgs) verified on storage.", flush=True)
+            return shard_name, 0.0
+        print(
+            f"[RE-RUN {tag}] {shard_name} mismatch on disk "
+            f"(found {len(existing_ids)} scenes vs expected {len(expected_ids)}) -> regenerating.",
+            flush=True,
+        )
 
     t0 = time.time()
     buf_dir = tmp_dir / shard_name
@@ -218,6 +237,7 @@ def run_single_shard(job: Dict) -> Tuple[str, float]:
         job["blender_bin"],
         "-b",
         "-t", "4",
+        "--python-exit-code", "1",
         "-P",
         str(REPO_ROOT / "comfortsharp_gen" / "blender_renderer.py"),
         "--",
@@ -251,6 +271,14 @@ def run_single_shard(job: Dict) -> Tuple[str, float]:
         raise RuntimeError(f"Blender failed on {shard_name} (exit code {proc.returncode})")
 
     meta_src = buf_dir / "metadata.jsonl"
+    rendered_ids = _read_metadata_scene_ids(meta_src)
+    if rendered_ids != expected_ids:
+        tail = blender_log.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
+        print("\n".join(tail), flush=True)
+        raise RuntimeError(
+            f"Incomplete shard {shard_name}: rendered {len(rendered_ids)}/{len(expected_ids)} scenes!"
+        )
+
     shard_tar_rel = f"shards/{shard_name}.tar"
     _postprocess_shard_images(meta_src, buf_dir, split, job["render_sympl_pngs"], shard_tar_rel)
 
@@ -390,6 +418,16 @@ def main():
         for idx, j in enumerate(jobs, start=1):
             j["job_idx"] = idx
             j["total_jobs"] = len(jobs)
+
+        # Clean up any stale orphan shard files from a previous different --max_images_per_shard / --shard_size setting
+        planned_names = {j["shard_name"] for j in jobs}
+        active_prefixes = tuple(f"{sp}_shard_" for sp in args.splits)
+        for folder_name, suffix in (("metadata", ".jsonl"), ("metadata", ".done"), ("shards", ".tar")):
+            folder = out_dir / folder_name
+            for p in folder.glob(f"*_shard_*{suffix}"):
+                if p.stem.startswith(active_prefixes) and p.stem not in planned_names:
+                    print(f"[CLEANUP] Removing stale shard file from different checkpoint size: {p.name}", flush=True)
+                    p.unlink(missing_ok=True)
 
         print(
             f"[INFO] Scheduled {len(jobs)} shard(s) (~{total_imgs_planned} rendered images) across splits {args.splits}.",
