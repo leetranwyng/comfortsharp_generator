@@ -157,6 +157,8 @@ def run_single_shard(job: Dict) -> Tuple[str, float]:
         cmd.append("--debug_arrows")
 
     env = os.environ.copy()
+    # CRITICAL on Kaggle/Colab: unset LD_PRELOAD (e.g. tcmalloc) which conflicts with Blender's jemalloc -> Segfault!
+    env.pop("LD_PRELOAD", None)
     if device == "cuda":
         env["CUDA_VISIBLE_DEVICES"] = str(job["gpu_id"])
 
