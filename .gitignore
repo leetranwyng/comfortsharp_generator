@@ -1,0 +1,22 @@
+# Raw & normalized 3D assets (upload assets/normalized/*.glb to Kaggle Dataset instead of GitHub)
+assets/assets/
+assets/raw/
+assets/__MACOSX/
+assets/normalized/
+assets/normalized.zip
+*.blend1
+
+# Keep essential lightweight base scene & registry tracked on GitHub:
+!assets/base_scene_centered.blend
+!assets/asset_registry.json
+
+# External reference repo & reference PDFs (not needed on Kaggle)
+CSE405/
+*.pdf
+
+# Python / Jupyter / OS junk
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
